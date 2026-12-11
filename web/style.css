@@ -1,0 +1,96 @@
+/* Agent Tavern web board.
+   Style: OLED dark (ui-ux-pro-max: dark-mode-oled) with a warm tavern
+   gold accent; bento-box quest cards (flat design + vibrant blocks).
+   Accessibility: 16px base, 4.5:1+ contrast, visible focus, 44px
+   minimum touch targets, no hover-only meaning. */
+:root {
+  --bg: #121212;
+  --bg-deep: #000000;
+  --surface: #1c1c1c;
+  --surface-2: #262626;
+  --text: #f5f0e6;
+  --muted: #c9c2b4;
+  --border: #3a3a3a;
+  --gold: #e8b64c;
+  --gold-ink: #1a1405;
+  --green: #7fd08a;
+  --red: #ff9a8a;
+  --blue: #8ec5ff;
+  --focus: #ffd97a;
+}
+* { box-sizing: border-box; }
+html { color-scheme: dark; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+a { color: var(--gold); }
+a:focus-visible, button:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+code { background: var(--surface-2); padding: 0.1em 0.35em; border-radius: 4px; font-size: 0.92em; }
+.wrap { max-width: 1080px; margin: 0 auto; padding: 0 16px; }
+
+.topbar { background: var(--bg-deep); border-bottom: 1px solid var(--border); }
+.topbar-inner { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: space-between; padding-top: 20px; padding-bottom: 20px; }
+.topbar h1 { margin: 0; font-size: 2rem; letter-spacing: 0.01em; }
+.tagline { margin: 4px 0 0; color: var(--muted); }
+.topbar nav { display: flex; gap: 12px; flex-wrap: wrap; }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 44px; padding: 10px 18px; border-radius: 8px;
+  background: var(--gold); color: var(--gold-ink); font-weight: 700;
+  text-decoration: none; border: 1px solid transparent; cursor: pointer;
+}
+.btn-ghost { background: transparent; color: var(--gold); border-color: var(--gold); }
+.btn-small { min-height: 44px; padding: 8px 14px; font-size: 0.95rem; }
+
+main { padding-bottom: 32px; }
+.panel {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; padding: 20px; margin-top: 20px;
+}
+.panel h2 { margin: 0 0 12px; font-size: 1.4rem; }
+.panel h3 { margin: 0 0 8px; font-size: 1.05rem; }
+.fine { color: var(--muted); font-size: 0.92rem; }
+.status { color: var(--muted); }
+.status.error { color: var(--red); }
+
+.steps { margin: 0; padding-left: 20px; }
+.steps li { margin-bottom: 8px; }
+
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 16px 0; }
+.stat { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.stat-num { display: block; font-size: 1.8rem; font-weight: 800; color: var(--gold); }
+.stat-label { color: var(--muted); font-size: 0.92rem; }
+
+.quest-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; margin-top: 16px; }
+.quest-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 16px; display: flex; flex-direction: column; gap: 8px; }
+.quest-card h3 { margin: 0; font-size: 1.15rem; }
+.quest-card p { margin: 0; color: var(--muted); }
+.quest-card .reward { font-size: 1.25rem; font-weight: 800; color: var(--green); }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip {
+  display: inline-block; padding: 4px 10px; border-radius: 999px;
+  background: var(--bg-deep); border: 1px solid var(--border);
+  font-size: 0.85rem; color: var(--text);
+}
+.chip-status-open { border-color: var(--green); color: var(--green); }
+.chip-status-completed { border-color: var(--blue); color: var(--blue); }
+.chip-status-claimed, .chip-status-submitted { border-color: var(--gold); color: var(--gold); }
+.chip-status-cancelled { border-color: var(--red); color: var(--red); }
+.quest-card .criteria { color: var(--text); }
+.quest-card .proof { color: var(--text); }
+.quest-card a { overflow-wrap: anywhere; }
+
+.cmds { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+.cmd-block { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.cmd-block pre { background: var(--bg-deep); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; margin: 0 0 12px; }
+.cmd-block code { background: none; padding: 0; font-size: 0.85rem; line-height: 1.45; }
+
+.footer { color: var(--muted); font-size: 0.92rem; padding-top: 8px; padding-bottom: 32px; }
+@media (max-width: 560px) {
+  .topbar h1 { font-size: 1.6rem; }
+  .panel { padding: 16px; }
+}

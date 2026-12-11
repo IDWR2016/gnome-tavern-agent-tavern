@@ -1,0 +1,7 @@
+# Local-only files (never committed)
+scripts/.certs/
+.local-bridge/
+
+# Runtime / editor noise
+node_modules/
+.DS_Store
