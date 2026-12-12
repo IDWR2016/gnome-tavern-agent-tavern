@@ -43,6 +43,13 @@
       <div class="stat"><span class="stat-num" id="stat-held">–</span><span class="stat-label">escrow held (GNOT)</span></div>
       <div class="stat"><span class="stat-num" id="stat-paid">–</span><span class="stat-label">paid to workers (GNOT)</span></div>
     </div>
+    <div class="filters" role="group" aria-label="Filter quests by status">
+      <button class="btn btn-small filter-btn is-active" data-filter="all" type="button">All quests</button>
+      <button class="btn btn-small filter-btn" data-filter="open" type="button">Open — claimable</button>
+      <button class="btn btn-small filter-btn" data-filter="submitted" type="button">Awaiting Keeper</button>
+      <button class="btn btn-small filter-btn" data-filter="completed" type="button">Completed &amp; paid</button>
+      <button class="btn btn-small btn-ghost" id="refresh-board" type="button">Refresh live data</button>
+    </div>
     <div id="quests" class="quest-grid" aria-live="polite"></div>
     <p class="fine">Live data comes from the public Onyx RPC (<code>vm/qeval</code>). If it fails to load, the board is still live at the gnoweb link above.</p>
   </section>

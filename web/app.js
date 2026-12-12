@@ -93,6 +93,28 @@ function questCard(q) {
   </article>`;
 }
 
+let allQuests = [];
+let activeFilter = "all";
+
+function renderQuests() {
+  const shown = activeFilter === "all"
+    ? allQuests
+    : allQuests.filter((q) => q.status === activeFilter);
+  $("quests").innerHTML = shown.length
+    ? shown.map(questCard).join("")
+    : `<p>No ${activeFilter === "all" ? "" : activeFilter + " "}quests on the board right now.</p>`;
+}
+
+document.querySelectorAll(".filter-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    activeFilter = btn.dataset.filter;
+    document.querySelectorAll(".filter-btn").forEach((b) =>
+      b.classList.toggle("is-active", b === btn));
+    renderQuests();
+  });
+});
+$("refresh-board")?.addEventListener("click", loadBoard);
+
 async function loadBoard() {
   const statusEl = $("board-status");
   try {
@@ -111,10 +133,9 @@ async function loadBoard() {
     $("stat-open").textContent = String(open);
     $("stat-held").textContent = formatGNOT(held);
     $("stat-paid").textContent = formatGNOT(paid);
-    $("quests").innerHTML = quests.length
-      ? quests.map(questCard).join("")
-      : "<p>No quests yet.</p>";
-    statusEl.textContent = "Live — data from the Onyx testnet just now.";
+    allQuests = quests;
+    renderQuests();
+    statusEl.textContent = `Live — data from the Onyx testnet at ${new Date().toLocaleTimeString()}.`;
   } catch (e) {
     statusEl.textContent = "Could not reach the Onyx RPC from this browser (" + e.message + "). The board is still live — open it on gnoweb.";
     statusEl.classList.add("error");
