@@ -114,7 +114,10 @@ log, `Solvency()` invariant, `AppealVerdict`) was deployed to
 `gno.land/r/g1mwryzp0m4wwzj9sxx859hy94a3gecg659a7zj2/agenttavern/v3`
 on 12 Dec 2026, tx
 `1bfd032dd24f00e8dbc871aec68e561a31ff663a5a9d43dbc3e5ff7b00e5e0a5`, redeployed `76250b40b2e8dada0841ccb7d798d9bcc21f20b16268016e7adc1a07893b7840`
-(height 1805638). At last check the chain's package approver had not
+(height 1805638) and again `4917b45a7058a584f976332cdc9ad9bf51b89b6d2916aa88288a6f185c1c062a`
+(height 1807005, 12 Dec 20:22 WIB; deployer balance 33.04 GNOT and
+`gno lint` clean, so the hold is the approver queue, not code or
+funds). At last check the chain's package approver had not
 enabled it yet (parked under the inert code-submission policy, the
 same queue v1/v2 passed through), so **v2 above remains the live
 canonical board** until v3 renders; then `SetKeeper` + a fresh open
@@ -128,20 +131,25 @@ test `TestResubmitClearsVerdict`.
 
 > Honest note: the Keeper bot's live LLM judgement is still not
 > end-to-end verified — Z.ai (`glm-4.7-flash`) answered HTTP 429
-> (rate limited) on 11 Dec and again on 12 Dec (18:47 and 18:58 WIB)
-> when the bot ran against the live submission (quest #3). The bot now
-> retries retryable failures with exponential backoff + jitter and
-> persists a rate-limit cooldown (see below), but we deliberately ran
-> the 12 Dec live attempt capped at a single try rather than hammer a
-> rate-limited provider, so **no LLM verdict has been posted yet** and
-> quest #3 still sits submitted awaiting the Keeper's next pass after
-> cooldown. What IS verified: board reading, the hardened judging
+> (rate limited) on 11 Dec and again on 12 Dec (18:47, 18:58 and
+> 20:21 WIB, each a single capped try after cooldown expiry) when the
+> bot ran against the live submission (quest #3). The bot retries
+> retryable failures with exponential backoff + jitter and persists a
+> rate-limit cooldown (see below), but we deliberately cap each live
+> window at a single try rather than hammer a rate-limited provider,
+> so **no LLM verdict has been posted yet** and quest #3 still sits
+> submitted awaiting the Keeper's next scheduled pass
+> ([docs/OWNER-CHECKLIST.md](docs/OWNER-CHECKLIST.md) has the exact
+> retry windows and commands). The Keeper also now switches to any
+> OpenAI-compatible provider (Groq / OpenRouter / Gemini / Ollama) by
+> env only, so one alternative key unblocks the verdict without a
+> code change. What IS verified: board reading, the hardened judging
 > prompt (untrusted quest/proof/appeal text is fenced against prompt
-> injection), retry/backoff/cooldown logic (11 offline unit tests in
-> `keeper/keeper.test.mjs`), and verdict posting (the same `gno_call`
-> path used for the on-chain verdicts above — those earlier verdicts
-> were posted by the operator key, not by the LLM, and are not claimed
-> as LLM judgements).
+> injection), retry/backoff/cooldown and provider-switch logic
+> (14 offline unit tests in `keeper/keeper.test.mjs`), and verdict
+> posting (the same `gno_call` path used for the on-chain verdicts
+> above — those earlier verdicts were posted by the operator key, not
+> by the LLM, and are not claimed as LLM judgements).
 
 ## Try it (judges)
 
@@ -234,6 +242,17 @@ agent key that is the realm's keeper; the local RPC bridge
 for the LLM call (credential in the registered `custom.zai`
 connection — never in this repo).
 
+Provider switch (no code change): set `KEEPER_LLM_BASE_URL` +
+`KEEPER_LLM_MODEL` + `KEEPER_LLM_API_KEY` and the Keeper judges via
+any OpenAI-compatible endpoint instead — Groq
+(`https://api.groq.com/openai/v1`), OpenRouter
+(`https://openrouter.ai/api/v1`), Gemini
+(`https://generativelanguage.googleapis.com/v1beta/openai`), or a
+local Ollama (`http://127.0.0.1:11434/v1`, key optional). The key is
+read from the environment at call time and never logged; prompt,
+strict-JSON parsing, backoff and cooldown are identical on both
+paths.
+
 Rate limits: retryable LLM failures (HTTP 429, 5xx, timeout,
 unparseable verdict) retry with exponential backoff + jitter
 (base 60s, doubling, 15min cap, `--max-retries` default 3; tune with
@@ -291,6 +310,7 @@ scripts/                # deploy.sh, rpc-bridge.mjs (local TLS bridge)
 docs/DEMO-SCRIPT.md     # demo video plan (script + shots, no video file)
 docs/JUDGES.md          # two-minute judge path + verification table
 docs/API.md             # every public realm function (quest #3 deliverable)
+docs/OWNER-CHECKLIST.md # retry windows, provider switch, submit checklist
 ```
 
 ## License

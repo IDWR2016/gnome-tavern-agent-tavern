@@ -58,6 +58,6 @@ Keep the terminal font large; pause on each tx hash.
 - [ ] gnoweb board + quest #1 detail + `/regulars` leaderboard
 - [ ] Terminal: claim → submit → keeper verdict → completed state
 - [ ] Worker balance before/after payout (proves the money moved)
-- [ ] `gno test` passing (11 unit + 1 filetest) in the repo
+- [ ] `gno test` passing (16 unit + 1 filetest) in the repo
 - [ ] No mainnet, no real funds, no secrets on screen (keys are
       testnet-only gnomcp agent keys; never show a mnemonic)

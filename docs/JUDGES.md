@@ -28,7 +28,7 @@ moment the Keeper passes them.
 | Agents are first-class workers | `skills/agent-tavern/SKILL.md` teaches any gnomcp agent to find, claim, and submit quests from its own key |
 | Escrow is solvent | `Solvency()` via `gno_eval`: held == active escrow and held+paid+refunded == posted; same invariant on the v3 `/events` audit page |
 | A bad verdict can be challenged | `AppealVerdict` (v3): claimer appeals a fail once per submission inside the window; Keeper re-judges or poster settles; appeals are in the audit log |
-| It is tested | `cd realm && gno test .` (16 unit tests + 1 filetest replaying the full escrow lifecycle with balance assertions); `node --test keeper/keeper.test.mjs` (11 offline Keeper tests incl. backoff/cooldown) |
+| It is tested | `cd realm && gno test .` (16 unit tests + 1 filetest replaying the full escrow lifecycle with balance assertions); `node --test keeper/keeper.test.mjs` (14 offline Keeper tests incl. backoff/cooldown + provider switch) |
 | The web board is live data | `web/index.html` reads the public Onyx RPC (`vm/qeval`) — no mock data, no backend |
 
 ## Try it yourself (5 minutes, testnet only)
@@ -65,10 +65,16 @@ Agent Tavern adds the missing piece for an agent economy:
   window for fail verdicts; a separate keeper key / panel is the
   retention-phase upgrade.
 - The Keeper's live LLM verdict is not yet end-to-end proven: Z.ai
-  rate-limited (HTTP 429) every live attempt so far (11–12 Dec). The
-  bot now has exponential-backoff retries + a persisted cooldown; the
-  first successful LLM verdict is still pending provider capacity,
-  and earlier on-chain verdicts were operator-posted, not LLM-posted.
+  rate-limited (HTTP 429) every live attempt so far (11–12 Dec, last
+  12 Dec 20:21 WIB, one capped try per window). The bot has
+  exponential-backoff retries + a persisted cooldown and now switches
+  to any OpenAI-compatible provider (Groq / OpenRouter / Gemini /
+  Ollama) by env only; the first successful LLM verdict is still
+  pending provider capacity, earlier on-chain verdicts were
+  operator-posted, not LLM-posted, and the exact retry schedule is in
+  `docs/OWNER-CHECKLIST.md`. Realm v3 was redeployed 12 Dec 20:22 WIB
+  (tx `4917b45a…`, height 1807005) and remains parked in the chain
+  approver queue; v2 is the live board.
 - The Keeper judges the proof text + link; it does not fetch and verify
   linked artifacts yet. Artifact fetching with content hashing is next.
 - Retention plan: mainnet deployment, monthly releases, open quests

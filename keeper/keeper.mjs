@@ -42,6 +42,16 @@
 //     key that is the realm's keeper (see scripts/deploy.sh).
 //   - python3 ~/workspace/custom-connectors/custom.zai/bin/zai_chat.py
 //     (credential lives in the registered custom.zai connection).
+//   - OR any OpenAI-compatible provider, selected purely by env (no
+//     code change, key never in this repo or in logs):
+//       KEEPER_LLM_BASE_URL=https://api.groq.com/openai/v1 \
+//       KEEPER_LLM_MODEL=<model-id> KEEPER_LLM_API_KEY=<key> \
+//       node keeper/keeper.mjs --once
+//     Works with Groq / OpenRouter / Gemini's OpenAI endpoint / a
+//     local Ollama (http://127.0.0.1:11434/v1, key optional). This is
+//     the escape hatch when the default provider rate-limits: the
+//     judging prompt, strict-JSON parsing, retry/backoff and cooldown
+//     are identical on both paths.
 import { spawn, execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -248,10 +258,93 @@ export function parseVerdict(content) {
   return { pass: verdict.pass, reason: verdict.reason.trim().slice(0, 1000) };
 }
 
+function llmError(code, retryable, msg) {
+  const e = new Error(msg);
+  e.code = code;
+  e.retryable = retryable;
+  return e;
+}
+
+// Provider selection is env-only. Default: Z.ai via the registered
+// custom.zai helper (credential never touches this process). Setting
+// KEEPER_LLM_BASE_URL switches to any OpenAI-compatible endpoint
+// (Groq, OpenRouter, Gemini OpenAI endpoint, local Ollama) with the
+// key read from KEEPER_LLM_API_KEY at call time and never logged.
+export function llmConfig(env = process.env) {
+  const baseUrl = String(env.KEEPER_LLM_BASE_URL || "").trim().replace(/\/+$/, "");
+  if (baseUrl) {
+    return {
+      provider: "openai-compatible",
+      baseUrl,
+      model: String(env.KEEPER_LLM_MODEL || "").trim(),
+      hasKey: Boolean(env.KEEPER_LLM_API_KEY),
+    };
+  }
+  return { provider: "zai", baseUrl: "", model: "glm-4.7-flash", hasKey: true };
+}
+
+// OpenAI-compatible chat-completions call. `fetchFn` is injectable so
+// tests run offline. Error classification matches the Z.ai path:
+// 429 -> RATE_LIMITED (retry, then cooldown), 5xx/network ->
+// TRANSIENT (retry), anything else -> FATAL (fail fast, no hammering
+// a misconfigured key).
+export async function judgeWithOpenAICompatible(q, {
+  fetchFn = fetch,
+  baseUrl,
+  model,
+  apiKey = "",
+  timeoutMs = 90000,
+} = {}) {
+  if (!baseUrl) throw llmError("FATAL", false, "KEEPER_LLM_BASE_URL is not set");
+  if (!model) throw llmError("FATAL", false, "KEEPER_LLM_MODEL is not set");
+  let res;
+  try {
+    res = await fetchFn(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: "user", content: buildPrompt(q) }],
+        max_tokens: 512,
+        temperature: 0,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+      redirect: "error",
+    });
+  } catch (e) {
+    throw llmError("TRANSIENT", true, "LLM provider unreachable: " + e.message);
+  }
+  if (res.status === 429) throw llmError("RATE_LIMITED", true, "LLM rate limited (HTTP 429)");
+  if (res.status >= 500) throw llmError("TRANSIENT", true, `LLM provider HTTP ${res.status}`);
+  if (!res.ok) throw llmError("FATAL", false, `LLM provider HTTP ${res.status} (check model/key)`);
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    throw llmError("BAD_VERDICT", true, "LLM provider returned non-JSON body");
+  }
+  try {
+    return parseVerdict(data.choices?.[0]?.message?.content || "");
+  } catch (e) {
+    throw llmError("BAD_VERDICT", true, "LLM output parse failed: " + e.message);
+  }
+}
+
 // One raw LLM call. Failures carry `code` + `retryable` so the retry
 // wrapper below can tell a rate limit (back off, then cooldown) from a
 // permanent error (bad request, missing credential: fail fast).
 export function judgeWithLLM(q) {
+  const cfg = llmConfig();
+  if (cfg.provider === "openai-compatible") {
+    return judgeWithOpenAICompatible(q, {
+      baseUrl: cfg.baseUrl,
+      model: cfg.model,
+      apiKey: process.env.KEEPER_LLM_API_KEY || "",
+    });
+  }
   const prompt = buildPrompt(q);
   return new Promise((resolve, reject) => {
     execFile("python3", [ZAI_CHAT, prompt, "glm-4.7-flash", "512"], { timeout: 90000 }, (err, stdout, stderr) => {

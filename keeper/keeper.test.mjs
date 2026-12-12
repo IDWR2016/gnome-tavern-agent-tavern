@@ -8,6 +8,7 @@ import path from "node:path";
 import {
   parseQuest, buildPrompt, parseVerdict,
   backoffDelayMs, judgeWithRetry, readCooldown, writeCooldown,
+  llmConfig, judgeWithOpenAICompatible,
 } from "./keeper.mjs";
 
 const SAMPLE = `#7 Write the API table
@@ -154,4 +155,60 @@ test("parseQuest + buildPrompt carry an appeal for re-judging", () => {
   const prompt = buildPrompt(q);
   assert.match(prompt, /APPEAL: the worker appealed/);
   assert.match(prompt, /<untrusted_appeal_reason>/);
+});
+
+test("llmConfig defaults to Z.ai and switches by env only", () => {
+  assert.equal(llmConfig({}).provider, "zai");
+  const cfg = llmConfig({
+    KEEPER_LLM_BASE_URL: "https://api.groq.com/openai/v1/",
+    KEEPER_LLM_MODEL: "some-model",
+    KEEPER_LLM_API_KEY: "test-key-not-real",
+  });
+  assert.equal(cfg.provider, "openai-compatible");
+  assert.equal(cfg.baseUrl, "https://api.groq.com/openai/v1"); // trailing slash stripped
+  assert.equal(cfg.model, "some-model");
+  assert.equal(cfg.hasKey, true);
+  assert.ok(!JSON.stringify(cfg).includes("test-key-not-real")); // key never in config/logs
+});
+
+test("judgeWithOpenAICompatible posts the fenced prompt and parses the verdict", async () => {
+  const q = parseQuest(SAMPLE);
+  let seen;
+  const fetchFn = async (url, opts) => {
+    seen = { url, opts };
+    return {
+      ok: true, status: 200,
+      json: async () => ({ choices: [{ message: { content: '{"pass": true, "reason": "All criteria evidenced."}' } }] }),
+    };
+  };
+  const v = await judgeWithOpenAICompatible(q, {
+    fetchFn, baseUrl: "https://example.test/v1", model: "m1", apiKey: "k",
+  });
+  assert.deepEqual(v, { pass: true, reason: "All criteria evidenced." });
+  assert.equal(seen.url, "https://example.test/v1/chat/completions");
+  assert.equal(seen.opts.headers.Authorization, "Bearer k");
+  const body = JSON.parse(seen.opts.body);
+  assert.equal(body.model, "m1");
+  assert.match(body.messages[0].content, /<untrusted_proof>/);
+});
+
+test("judgeWithOpenAICompatible classifies 429 retryable and 401 fatal", async () => {
+  const q = parseQuest(SAMPLE);
+  const mk = (status) => async () => ({ ok: false, status, json: async () => ({}) });
+  await assert.rejects(
+    judgeWithOpenAICompatible(q, { fetchFn: mk(429), baseUrl: "https://x.test/v1", model: "m" }),
+    (e) => e.code === "RATE_LIMITED" && e.retryable === true,
+  );
+  await assert.rejects(
+    judgeWithOpenAICompatible(q, { fetchFn: mk(401), baseUrl: "https://x.test/v1", model: "m" }),
+    (e) => e.code === "FATAL" && e.retryable === false,
+  );
+  await assert.rejects(
+    judgeWithOpenAICompatible(q, { fetchFn: mk(503), baseUrl: "https://x.test/v1", model: "m" }),
+    (e) => e.code === "TRANSIENT" && e.retryable === true,
+  );
+  await assert.rejects(
+    judgeWithOpenAICompatible(q, { fetchFn: mk(200), baseUrl: "https://x.test/v1", model: "" }),
+    (e) => e.code === "FATAL",
+  );
 });
