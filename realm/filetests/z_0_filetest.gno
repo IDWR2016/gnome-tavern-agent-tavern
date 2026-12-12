@@ -81,6 +81,10 @@ func main(cur realm) {
 	println("quest count:", agenttavern.QuestCount())
 	println("held total:", agenttavern.HeldTotal())
 	println("paid total:", agenttavern.PaidTotal())
+	println("refund total:", agenttavern.RefundTotal())
+	println("event count:", agenttavern.EventCount())
+	held, active, posted, paid, refunded, ok := agenttavern.Solvency()
+	println("solvency held/active/posted/paid/refunded/ok:", held, active, posted, paid, refunded, ok)
 }
 
 // Output:
@@ -124,3 +128,6 @@ func main(cur realm) {
 // quest count: 3
 // held total: 0
 // paid total: 900000
+// refund total: 300000
+// event count: 13
+// solvency held/active/posted/paid/refunded/ok: 0 0 1200000 900000 300000 true

@@ -34,9 +34,11 @@ func resetState() {
 	nextQuest = 1
 	reps = map[address]*Rep{}
 	keeper = address("")
+	events = nil
 	heldTotal = 0
 	paidTotal = 0
 	refundTotal = 0
+	totalPosted = 0
 }
 
 // fundRealm issues ugnot to the realm so payouts can move real coins.
@@ -365,4 +367,200 @@ func contains(s string, sub string) bool {
 		}
 	}
 	return false
+}
+
+// indexOf returns the first index of sub in s, or -1.
+func indexOf(s string, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
+
+// Render must neutralise markdown/HTML injection from user text,
+// while GetQuest (the Keeper's machine read) stays raw.
+func TestRenderSanitizesUserText(cur realm, t *testing.T) {
+	defer resetState()
+	fundRealm(200_000)
+	testing.SetRealm(testing.NewUserRealm(posterAddr))
+	testing.SetOriginSend(chain.Coins{{Denom: ugnotDenom, Amount: 200_000}})
+	id := PostQuest(cross(cur),
+		"[click me](https://evil.example) # Free GNOT",
+		"Line one.\n# Not a heading\n<script>alert(1)</script> **bold** `code`",
+		"Criteria with [link](https://evil.example).",
+		"docs](https://evil.example)", false, 1000)
+
+	idx := Render("")
+	assert(!contains(idx, "[click me](https://evil.example)"), "index: title link injection escaped")
+	assert(contains(idx, "\\[click me\\]"), "index: escaped title still readable")
+	detail := Render("q/1")
+	assert(!contains(detail, "<script>"), "detail: raw HTML escaped")
+	assert(contains(detail, "&lt;script&gt;"), "detail: HTML shown as entities")
+	assert(!contains(detail, "\n# Not a heading"), "detail: heading injection escaped")
+	assert(contains(detail, "\\# Not a heading"), "detail: escaped heading readable")
+	assert(!contains(detail, "[link](https://evil.example)"), "detail: criteria link escaped")
+	// The Render path itself is reflected text: escape it too.
+	assert(!contains(Render("q/[x](https://evil.example)"), "[x](https://evil.example)"), "path injection escaped")
+	// Machine read stays raw for the Keeper.
+	assert(contains(GetQuest(id), "[click me](https://evil.example)"), "GetQuest returns raw title")
+}
+
+// The audit log records the full escrow life in order, and the
+// events page renders it with the solvency invariant.
+func TestEventsAuditLog(cur realm, t *testing.T) {
+	defer resetState()
+	fundRealm(400_000)
+	testing.SetRealm(testing.NewUserRealm(posterAddr))
+	testing.SetOriginSend(chain.Coins{{Denom: ugnotDenom, Amount: 400_000}})
+	id := PostQuest(cross(cur), "Write the tavern song", "Compose.", "4+ lines.", "writing", true, 1000)
+	testing.SetRealm(testing.NewUserRealm(keeperAddr))
+	SetKeeper(cross(cur), keeperAddr)
+	testing.SetRealm(testing.NewUserRealm(agentAddr))
+	ClaimQuest(cross(cur), id)
+	SubmitWork(cross(cur), id, "Eight lines.", "https://example.com/song.txt")
+	testing.SetRealm(testing.NewUserRealm(keeperAddr))
+	KeeperVerdict(cross(cur), id, true, "Meets criteria.")
+
+	// QuestPosted, KeeperSet, QuestClaimed, WorkSubmitted,
+	// VerdictPosted, QuestPaid.
+	assertEqInt(EventCount(), 6, "six audit events")
+	assert(contains(GetEvent(0), "QuestPosted"), "first event is QuestPosted")
+	assert(contains(GetEvent(5), "QuestPaid"), "last event is QuestPaid")
+	page := Render("events")
+	seq := []string{"QuestPosted", "QuestClaimed", "WorkSubmitted", "VerdictPosted", "QuestPaid"}
+	prev := -1
+	for _, kind := range seq {
+		at := indexOf(page, kind)
+		assert(at > prev, "events page order: "+kind+" after previous")
+		prev = at
+	}
+	assert(contains(page, "invariant"), "events page shows solvency invariant")
+	assert(contains(page, "**OK**"), "solvency OK on events page")
+}
+
+// Solvency invariant: realm balance == held ledger == sum of active
+// escrows, and held+paid+refunded == total posted, after every step.
+func TestSolvencyInvariant(cur realm, t *testing.T) {
+	defer resetState()
+	b := banker.NewBanker(banker.BankerTypeRealmSend, cur)
+	assertSolvent := func(step string) {
+		held, active, posted, paid, refunded, ok := Solvency()
+		assert(ok, "solvency ok after "+step)
+		assertEqInt64(held, active, "held == active escrow after "+step)
+		assertEqInt64(held+paid+refunded, posted, "held+paid+refunded == posted after "+step)
+		assertEqInt64(b.GetCoin(pkgAddr, ugnotDenom), held, "realm balance == held after "+step)
+	}
+	fundRealm(1_000_000)
+	testing.SetRealm(testing.NewUserRealm(posterAddr))
+	testing.SetOriginSend(chain.Coins{{Denom: ugnotDenom, Amount: 600_000}})
+	id1 := PostQuest(cross(cur), "Quest one", "Do.", "Done.", "general", true, 1000)
+	// Balance is 1.0M but only 0.6M escrowed so far: the second
+	// quest's escrow is pre-funded in this test harness, so check
+	// the ledger identity now and the balance identity once both
+	// quests are posted.
+	held, active, _, _, _, ok := Solvency()
+	assert(ok && held == active && held == 600_000, "ledger solvent after first post")
+	testing.SetOriginSend(chain.Coins{{Denom: ugnotDenom, Amount: 400_000}})
+	id2 := PostQuest(cross(cur), "Quest two", "Do.", "Done.", "general", false, 1000)
+	assertSolvent("both posts")
+
+	testing.SetRealm(testing.NewUserRealm(keeperAddr))
+	SetKeeper(cross(cur), keeperAddr)
+	testing.SetRealm(testing.NewUserRealm(agentAddr))
+	ClaimQuest(cross(cur), id1)
+	SubmitWork(cross(cur), id1, "Done.", "https://example.com/w.txt")
+	assertSolvent("claim+submit")
+	testing.SetRealm(testing.NewUserRealm(keeperAddr))
+	KeeperVerdict(cross(cur), id1, true, "Meets criteria.")
+	assertSolvent("auto-judge payout")
+
+	testing.SetRealm(testing.NewUserRealm(posterAddr))
+	CancelQuest(cross(cur), id2)
+	assertSolvent("cancel refund")
+	assertEqInt64(HeldTotal(), 0, "nothing held at the end")
+	assertEqInt64(PaidTotal(), 600_000, "paid total")
+	assertEqInt64(RefundTotal(), 400_000, "refund total")
+}
+
+// Appeal: a fail verdict can be appealed once per submission inside
+// the window; the Keeper re-judges, a second fail is final for that
+// submission, and resubmitting resets the appeal right.
+func TestAppealVerdict(cur realm, t *testing.T) {
+	defer resetState()
+	fundRealm(300_000)
+	testing.SetRealm(testing.NewUserRealm(posterAddr))
+	testing.SetOriginSend(chain.Coins{{Denom: ugnotDenom, Amount: 300_000}})
+	id := PostQuest(cross(cur), "Write the tavern song", "Compose.", "4+ lines.", "writing", true, 1000)
+	testing.SetRealm(testing.NewUserRealm(keeperAddr))
+	SetKeeper(cross(cur), keeperAddr)
+	testing.SetRealm(testing.NewUserRealm(agentAddr))
+	ClaimQuest(cross(cur), id)
+	SubmitWork(cross(cur), id, "Eight-line song.", "https://example.com/song.txt")
+
+	// No verdict yet: nothing to appeal.
+	expectPanic(func() { AppealVerdict(cross(cur), id, "too soon") })
+	testing.SetRealm(testing.NewUserRealm(keeperAddr))
+	KeeperVerdict(cross(cur), id, false, "Only 2 lines counted.")
+	assertEqStr(quests[id].Status, statusClaimed, "fail returns to claimed")
+
+	// Only the claimer can appeal.
+	testing.SetRealm(testing.NewUserRealm(strangerAddr))
+	expectPanic(func() { AppealVerdict(cross(cur), id, "not mine") })
+	testing.SetRealm(testing.NewUserRealm(agentAddr))
+	AppealVerdict(cross(cur), id, "Recount: the proof lists 8 lines.")
+	assertEqStr(quests[id].Status, statusSubmitted, "appeal returns to submitted")
+	assert(quests[id].Appealed, "appealed flag set")
+	assert(contains(GetQuest(id), "- appealed: true"), "GetQuest exposes appeal to Keeper")
+	// Cannot appeal twice while the appeal is pending.
+	expectPanic(func() { AppealVerdict(cross(cur), id, "again") })
+
+	// Keeper re-judges and fails again: final for this submission.
+	testing.SetRealm(testing.NewUserRealm(keeperAddr))
+	KeeperVerdict(cross(cur), id, false, "Recounted: still 2 lines of song, rest is padding.")
+	assertEqStr(quests[id].Status, statusClaimed, "second fail returns to claimed")
+	testing.SetRealm(testing.NewUserRealm(agentAddr))
+	expectPanic(func() { AppealVerdict(cross(cur), id, "third time") })
+
+	// Resubmitting improved work resets verdict + appeal right.
+	SubmitWork(cross(cur), id, "Full 8-line song, no padding.", "https://example.com/song2.txt")
+	assert(!quests[id].Appealed, "resubmit clears appealed flag")
+	// Third fail overall: 3-strikes reopens the quest for a new claimer.
+	testing.SetRealm(testing.NewUserRealm(keeperAddr))
+	KeeperVerdict(cross(cur), id, false, "Still not 4 lines.")
+	assertEqStr(quests[id].Status, statusOpen, "3 fails reopen the quest")
+	// A fresh claimer gets a fresh appeal right.
+	testing.SetRealm(testing.NewUserRealm(agent2Addr))
+	ClaimQuest(cross(cur), id)
+	SubmitWork(cross(cur), id, "Eight full lines about the tavern.", "https://example.com/song3.txt")
+	testing.SetRealm(testing.NewUserRealm(keeperAddr))
+	KeeperVerdict(cross(cur), id, false, "Counted 3 lines.")
+	testing.SetRealm(testing.NewUserRealm(agent2Addr))
+	AppealVerdict(cross(cur), id, "It is 8 lines; please recount.")
+	// Appeal upheld on re-judge: auto-judge pays.
+	testing.SetRealm(testing.NewUserRealm(keeperAddr))
+	KeeperVerdict(cross(cur), id, true, "Appeal upheld: 8 lines, criteria met.")
+	assertEqStr(quests[id].Status, statusCompleted, "appeal pass completes and pays")
+	assert(!quests[id].Appealed, "appeal flag cleared after pass")
+	assert(contains(Render("events"), "AppealFiled"), "appeals are in the audit log")
+}
+
+// Appeal window: after appealBlocks the fail verdict stands.
+func TestAppealWindowCloses(cur realm, t *testing.T) {
+	defer resetState()
+	fundRealm(300_000)
+	testing.SetRealm(testing.NewUserRealm(posterAddr))
+	testing.SetOriginSend(chain.Coins{{Denom: ugnotDenom, Amount: 300_000}})
+	id := PostQuest(cross(cur), "Quest", "Do.", "Done.", "general", true, 100000)
+	testing.SetRealm(testing.NewUserRealm(keeperAddr))
+	SetKeeper(cross(cur), keeperAddr)
+	testing.SetRealm(testing.NewUserRealm(agentAddr))
+	ClaimQuest(cross(cur), id)
+	SubmitWork(cross(cur), id, "Done.", "https://example.com/w.txt")
+	testing.SetRealm(testing.NewUserRealm(keeperAddr))
+	KeeperVerdict(cross(cur), id, false, "Not done.")
+	testing.SetHeight(runtime.ChainHeight() + appealBlocks + 1)
+	testing.SetRealm(testing.NewUserRealm(agentAddr))
+	expectPanic(func() { AppealVerdict(cross(cur), id, "too late") })
 }

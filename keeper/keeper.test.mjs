@@ -2,7 +2,13 @@
 // Run: node --test keeper/keeper.test.mjs   (no chain, no LLM, no keys)
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseQuest, buildPrompt, parseVerdict } from "./keeper.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  parseQuest, buildPrompt, parseVerdict,
+  backoffDelayMs, judgeWithRetry, readCooldown, writeCooldown,
+} from "./keeper.mjs";
 
 const SAMPLE = `#7 Write the API table
 - status: submitted
@@ -65,4 +71,87 @@ test("parseVerdict rejects non-JSON and malformed verdicts", () => {
   assert.throws(() => parseVerdict("looks good to me"));
   assert.throws(() => parseVerdict('{"pass": "yes", "reason": "ok"}'));
   assert.throws(() => parseVerdict('{"pass": true, "reason": "  "}'));
+});
+
+test("backoffDelayMs doubles per attempt, jitters, and caps", () => {
+  const noJitter = () => 0; // lower bound: ceiling/2
+  assert.equal(backoffDelayMs(0, { baseMs: 60000, rand: noJitter }), 30000);
+  assert.equal(backoffDelayMs(1, { baseMs: 60000, rand: noJitter }), 60000);
+  assert.equal(backoffDelayMs(2, { baseMs: 60000, rand: noJitter }), 120000);
+  assert.equal(backoffDelayMs(3, { baseMs: 60000, rand: () => 1 }), 480000);
+  // Cap: attempt 10 would be 60s*1024, capped at 15min.
+  assert.equal(backoffDelayMs(10, { baseMs: 60000, rand: () => 1 }), 900000);
+});
+
+test("judgeWithRetry retries a 429 with backoff, then succeeds", async () => {
+  let calls = 0;
+  const delays = [];
+  const judge = async () => {
+    calls++;
+    if (calls < 3) {
+      const e = new Error("LLM rate limited (HTTP 429)");
+      e.code = "RATE_LIMITED";
+      e.retryable = true;
+      throw e;
+    }
+    return { pass: true, reason: "ok" };
+  };
+  const v = await judgeWithRetry({}, {
+    judge, maxRetries: 3, baseMs: 1000, rand: () => 0,
+    sleepFn: async (ms) => delays.push(ms),
+  });
+  assert.equal(v.pass, true);
+  assert.equal(calls, 3);
+  assert.deepEqual(delays, [500, 1000]); // exponential: base/2, base
+});
+
+test("judgeWithRetry gives up after maxRetries and rethrows the 429", async () => {
+  let calls = 0;
+  const judge = async () => {
+    calls++;
+    const e = new Error("LLM rate limited (HTTP 429)");
+    e.code = "RATE_LIMITED";
+    e.retryable = true;
+    throw e;
+  };
+  await assert.rejects(
+    judgeWithRetry({}, { judge, maxRetries: 2, baseMs: 10, sleepFn: async () => {} }),
+    /429/,
+  );
+  assert.equal(calls, 3); // 1 try + 2 retries, no more
+});
+
+test("judgeWithRetry never retries a fatal error", async () => {
+  let calls = 0;
+  const judge = async () => {
+    calls++;
+    const e = new Error("zai_chat failed: bad request");
+    e.code = "FATAL";
+    e.retryable = false;
+    throw e;
+  };
+  await assert.rejects(
+    judgeWithRetry({}, { judge, maxRetries: 5, sleepFn: async () => {} }),
+    /bad request/,
+  );
+  assert.equal(calls, 1);
+});
+
+test("cooldown persists to disk and expires", () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "keeper-")), "cd.json");
+  assert.equal(readCooldown(file), null);
+  writeCooldown(Date.now() + 60000, "HTTP 429 after retries", file);
+  const cd = readCooldown(file);
+  assert.equal(cd.reason, "HTTP 429 after retries");
+  assert.ok(cd.until > Date.now());
+  assert.equal(readCooldown(file, Date.now() + 120000), null); // expired
+});
+
+test("parseQuest + buildPrompt carry an appeal for re-judging", () => {
+  const q = parseQuest(SAMPLE + "- keeper verdict: fail — table incomplete\n- appealed: true\n- appeal reason: every function is listed, recount\n");
+  assert.equal(q.appealed, true);
+  assert.match(q.appealReason, /recount/);
+  const prompt = buildPrompt(q);
+  assert.match(prompt, /APPEAL: the worker appealed/);
+  assert.match(prompt, /<untrusted_appeal_reason>/);
 });

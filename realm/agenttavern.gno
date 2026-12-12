@@ -24,31 +24,44 @@
 //  5. ApproveQuest / RejectQuest — the poster settles or reopens.
 //  6. CancelQuest — the poster refunds an unclaimed (or expired) quest.
 //  7. ExpireQuest — anyone can release an expired claim.
+//  8. AppealVerdict — a claimer who got a fail verdict can appeal once
+//     per submission within the appeal window; the quest returns to
+//     submitted and the Keeper re-judges the same proof (the poster
+//     can also settle an appealed quest by hand). A second fail is
+//     final for that submission.
+//
+// Audit: every state change appends to an on-chain event log
+// (QuestPosted → QuestClaimed → WorkSubmitted → VerdictPosted →
+// QuestPaid, plus refunds, rejections, expiries, appeals), rendered
+// at Render("events"). Solvency() exposes the accounting invariant
+// held == active escrow and held+paid+refunded == total posted.
+// Render() markdown-escapes all user text, so a quest title or proof
+// cannot inject links, headings, or HTML into the gnoweb pages.
 //
 // Reputation: every completed quest updates the claimer's on-chain
 // record (quests completed, GNOT earned). Render("/regulars") is the
 // leaderboard of Tavern Regulars.
 //
 // Security (follows docs/resources/effective-gno.md):
-//  - PostQuest requires a direct EOA call (cur.Previous().IsUserCall())
-//    paired with unsafe.OriginSend(); otherwise the send envelope could
-//    describe coins that never landed in this realm.
-//  - All other mutations require IsUserCall() too, so a malicious realm
-//    cannot act as a user against this board.
-//  - Checks-effects-interactions: state flips before any coin movement;
-//    a panic in the payout reverts the flip with it.
-//  - Payouts only ever go to the recorded poster (refund) or claimer
-//    (reward), for exactly the stored escrow amount; the realm balance
-//    is cross-checked before paying.
+//   - PostQuest requires a direct EOA call (cur.Previous().IsUserCall())
+//     paired with unsafe.OriginSend(); otherwise the send envelope could
+//     describe coins that never landed in this realm.
+//   - All other mutations require IsUserCall() too, so a malicious realm
+//     cannot act as a user against this board.
+//   - Checks-effects-interactions: state flips before any coin movement;
+//     a panic in the payout reverts the flip with it.
+//   - Payouts only ever go to the recorded poster (refund) or claimer
+//     (reward), for exactly the stored escrow amount; the realm balance
+//     is cross-checked before paying.
 package agenttavern
 
 import (
 	"chain"
 	"chain/banker"
 	"chain/runtime"
+	"chain/runtime/unsafe"
 	"strconv"
 	"strings"
-	"chain/runtime/unsafe"
 )
 
 const (
@@ -65,6 +78,11 @@ const (
 	// maxAttempts is how many failed Keeper verdicts a claim survives
 	// before the quest reopens for a new claimer.
 	maxAttempts = 3
+	// appealBlocks is the window after a fail verdict during which
+	// the claimer may appeal (~28h at ~5s/block on Onyx).
+	appealBlocks = int64(20000)
+	// maxEventsShown caps the Render("events") audit page.
+	maxEventsShown = 100
 	// Field length caps, to bound on-chain storage per quest.
 	maxTitleLen       = 100
 	maxDescriptionLen = 2000
@@ -73,6 +91,8 @@ const (
 	maxProofLen       = 4000
 	maxLinkLen        = 300
 	maxReasonLen      = 1000
+	maxAppealLen      = 500
+	maxEventDetailLen = 200
 )
 
 // Status values for Quest.Status.
@@ -86,25 +106,39 @@ const (
 
 // Quest is one bounty on the board.
 type Quest struct {
-	ID             int
-	Poster         address
-	Title          string
-	Description    string
-	Criteria       string // acceptance criteria, written for an agent to check
-	Category       string
-	RewardUgnot    int64
-	AutoJudge      bool
-	Status         string
-	Claimer        address
-	DeadlineHeight int64
-	ClaimBlocks    int64
-	Proof          string
-	ProofLink      string
-	Verdict        string // "", "pass", "fail"
-	VerdictReason  string
-	Attempts       int
-	CreatedHeight  int64
+	ID              int
+	Poster          address
+	Title           string
+	Description     string
+	Criteria        string // acceptance criteria, written for an agent to check
+	Category        string
+	RewardUgnot     int64
+	AutoJudge       bool
+	Status          string
+	Claimer         address
+	DeadlineHeight  int64
+	ClaimBlocks     int64
+	Proof           string
+	ProofLink       string
+	Verdict         string // "", "pass", "fail"
+	VerdictReason   string
+	VerdictHeight   int64 // block of the latest verdict (appeal window)
+	Appealed        bool  // current submission was appealed after a fail
+	AppealReason    string
+	Attempts        int
+	CreatedHeight   int64
 	CompletedHeight int64
+}
+
+// Event is one entry in the append-only audit log. Kind is one of
+// QuestPosted, QuestClaimed, WorkSubmitted, VerdictPosted, QuestPaid,
+// QuestRefunded, QuestRejected, ClaimExpired, AppealFiled, KeeperSet.
+type Event struct {
+	Height  int64
+	Kind    string
+	QuestID int // 0 for board-level events (KeeperSet)
+	Actor   address
+	Detail  string
 }
 
 // Rep is one address's on-chain reputation as a worker and poster.
@@ -120,11 +154,42 @@ var (
 	nextQuest = 1
 	reps      = map[address]*Rep{}
 	keeper    address // the Tavern Keeper agent; "" until SetKeeper runs
-	// Accounting (must always equal the realm's ugnot balance).
+	events    []Event // append-only audit log, oldest first
+	// Accounting. Invariant (see Solvency): heldTotal equals the sum
+	// of rewards of open/claimed/submitted quests, and
+	// heldTotal+paidTotal+refundTotal equals totalPosted. The realm
+	// balance must cover heldTotal; pay() cross-checks it.
 	heldTotal   int64 // ugnot escrowed in open/claimed/submitted quests
 	paidTotal   int64 // ugnot ever paid out to claimers
 	refundTotal int64 // ugnot ever refunded to posters
+	totalPosted int64 // ugnot ever escrowed via PostQuest
 )
+
+// logEvent appends one audit entry. Detail is capped; Render escapes it.
+func logEvent(kind string, questID int, actor address, detail string) {
+	if len(detail) > maxEventDetailLen {
+		detail = detail[:maxEventDetailLen]
+	}
+	events = append(events, Event{
+		Height:  runtime.ChainHeight(),
+		Kind:    kind,
+		QuestID: questID,
+		Actor:   actor,
+		Detail:  detail,
+	})
+}
+
+// assertAccounting panics if the O(1) accounting identity breaks.
+// Called after every money-moving mutation; the full escrow-sum
+// check lives in Solvency() and the tests.
+func assertAccounting() {
+	if heldTotal+paidTotal+refundTotal != totalPosted {
+		panic("accounting invariant broken: held+paid+refunded != total posted")
+	}
+	if heldTotal < 0 {
+		panic("accounting invariant broken: negative escrow")
+	}
+}
 
 // repOf returns the reputation record for addr, creating it if needed.
 func repOf(addr address) *Rep {
@@ -221,7 +286,10 @@ func PostQuest(cur realm, title string, description string, criteria string, cat
 		CreatedHeight: runtime.ChainHeight(),
 	}
 	heldTotal += sent[0].Amount
+	totalPosted += sent[0].Amount
 	repOf(poster).Posted++
+	logEvent("QuestPosted", id, poster, title+" ("+strconv.FormatInt(sent[0].Amount, 10)+" ugnot escrowed)")
+	assertAccounting()
 	return id
 }
 
@@ -244,7 +312,11 @@ func ClaimQuest(cur realm, id int) {
 	q.ProofLink = ""
 	q.Verdict = ""
 	q.VerdictReason = ""
+	q.VerdictHeight = 0
+	q.Appealed = false
+	q.AppealReason = ""
 	q.Attempts = 0
+	logEvent("QuestClaimed", id, claimer, "deadline block "+strconv.FormatInt(q.DeadlineHeight, 10))
 }
 
 // SubmitWork files proof for a claimed quest. Claimer only.
@@ -274,6 +346,10 @@ func SubmitWork(cur realm, id int, proof string, proofLink string) {
 	// claimed for exactly this resubmission).
 	q.Verdict = ""
 	q.VerdictReason = ""
+	q.VerdictHeight = 0
+	q.Appealed = false
+	q.AppealReason = ""
+	logEvent("WorkSubmitted", id, q.Claimer, proofLink)
 }
 
 // KeeperVerdict records the Tavern Keeper's review of a submission.
@@ -298,9 +374,14 @@ func KeeperVerdict(cur realm, id int, pass bool, reason string) {
 	if reason == "" || len(reason) > maxReasonLen {
 		panic("KeeperVerdict: reason must be 1-1000 chars")
 	}
+	q.VerdictHeight = runtime.ChainHeight()
 	if pass {
 		q.Verdict = "pass"
 		q.VerdictReason = reason
+		// An appeal that ends in a pass is resolved; clearing the
+		// flag stops the Keeper bot re-judging a settled appeal.
+		q.Appealed = false
+		logEvent("VerdictPosted", id, keeper, "pass — "+reason)
 		if q.AutoJudge {
 			completeQuest(cur, q)
 		}
@@ -311,14 +392,47 @@ func KeeperVerdict(cur realm, id int, pass bool, reason string) {
 	repOf(q.Claimer).Failed++
 	q.Verdict = "fail"
 	q.VerdictReason = reason
+	logEvent("VerdictPosted", id, keeper, "fail — "+reason)
 	if q.Attempts >= maxAttempts {
 		q.Status = statusOpen
 		q.Claimer = address("")
 		q.Proof = ""
 		q.ProofLink = ""
+		q.Appealed = false
+		q.AppealReason = ""
 	} else {
 		q.Status = statusClaimed
 	}
+}
+
+// AppealVerdict challenges a fail verdict. Claimer only, once per
+// submission, within appealBlocks of the verdict. The quest returns
+// to submitted with the same proof; the Keeper re-judges it (with the
+// appeal reason in its prompt) or the poster settles it by hand. A
+// second fail is final for that submission — the claimer must
+// resubmit improved work, which resets the appeal right.
+func AppealVerdict(cur realm, id int, reason string) {
+	requireUserCall(cur, "AppealVerdict")
+	q := mustQuest(id)
+	if cur.Previous().Address() != q.Claimer {
+		panic("AppealVerdict: only the claimer can appeal")
+	}
+	if q.Status != statusClaimed || q.Verdict != "fail" {
+		panic("AppealVerdict: only a failed verdict can be appealed")
+	}
+	if q.Appealed {
+		panic("AppealVerdict: this submission was already appealed")
+	}
+	if runtime.ChainHeight() > q.VerdictHeight+appealBlocks {
+		panic("AppealVerdict: appeal window has closed")
+	}
+	if reason == "" || len(reason) > maxAppealLen {
+		panic("AppealVerdict: reason must be 1-500 chars")
+	}
+	q.Status = statusSubmitted
+	q.Appealed = true
+	q.AppealReason = reason
+	logEvent("AppealFiled", id, q.Claimer, reason)
 }
 
 // ApproveQuest settles a submitted quest by hand. Poster only; pays the
@@ -352,7 +466,11 @@ func RejectQuest(cur realm, id int) {
 	q.ProofLink = ""
 	q.Verdict = ""
 	q.VerdictReason = ""
+	q.VerdictHeight = 0
+	q.Appealed = false
+	q.AppealReason = ""
 	q.Attempts = 0
+	logEvent("QuestRejected", id, q.Poster, "poster rejected the submission; quest reopened")
 }
 
 // CancelQuest refunds the escrow to the poster. Only for open quests,
@@ -373,6 +491,8 @@ func CancelQuest(cur realm, id int) {
 	q.Status = statusCancelled
 	heldTotal -= q.RewardUgnot
 	refundTotal += q.RewardUgnot
+	logEvent("QuestRefunded", id, q.Poster, strconv.FormatInt(q.RewardUgnot, 10)+" ugnot refunded to poster")
+	assertAccounting()
 	pay(cur, q.Poster, q.RewardUgnot)
 }
 
@@ -393,7 +513,11 @@ func ExpireQuest(cur realm, id int) {
 	q.ProofLink = ""
 	q.Verdict = ""
 	q.VerdictReason = ""
+	q.VerdictHeight = 0
+	q.Appealed = false
+	q.AppealReason = ""
 	q.Attempts = 0
+	logEvent("ClaimExpired", id, cur.Previous().Address(), "claim deadline passed; quest reopened")
 }
 
 // SetKeeper appoints the Tavern Keeper. The first call wins (run it
@@ -406,6 +530,7 @@ func SetKeeper(cur realm, keeperAddr address) {
 			panic("SetKeeper: keeper address must not be empty")
 		}
 		keeper = keeperAddr
+		logEvent("KeeperSet", 0, cur.Previous().Address(), "keeper appointed: "+keeperAddr.String())
 		return
 	}
 	if cur.Previous().Address() != keeper {
@@ -415,6 +540,7 @@ func SetKeeper(cur realm, keeperAddr address) {
 		panic("SetKeeper: keeper address must not be empty")
 	}
 	keeper = keeperAddr
+	logEvent("KeeperSet", 0, cur.Previous().Address(), "keeper rotated to: "+keeperAddr.String())
 }
 
 // completeQuest flips a submitted quest to completed and pays the
@@ -427,6 +553,8 @@ func completeQuest(cur realm, q *Quest) {
 	rep := repOf(q.Claimer)
 	rep.Completed++
 	rep.Earned += q.RewardUgnot
+	logEvent("QuestPaid", q.ID, q.Claimer, strconv.FormatInt(q.RewardUgnot, 10)+" ugnot paid to claimer")
+	assertAccounting()
 	pay(cur, q.Claimer, q.RewardUgnot)
 }
 
@@ -452,6 +580,45 @@ func PaidTotal() int64 {
 	return paidTotal
 }
 
+// RefundTotal returns the ugnot ever refunded to posters.
+func RefundTotal() int64 {
+	return refundTotal
+}
+
+// EventCount returns how many audit events have been logged.
+func EventCount() int {
+	return len(events)
+}
+
+// GetEvent returns audit event i (0-based, oldest first) as text:
+// "height|kind|questID|actor|detail".
+func GetEvent(i int) string {
+	if i < 0 || i >= len(events) {
+		panic("GetEvent: index out of range")
+	}
+	e := events[i]
+	return strconv.FormatInt(e.Height, 10) + "|" + e.Kind + "|" +
+		strconv.Itoa(e.QuestID) + "|" + e.Actor.String() + "|" + e.Detail
+}
+
+// Solvency checks the escrow accounting invariant and returns the
+// numbers behind it: held (escrow ledger), active (sum of rewards
+// of open/claimed/submitted quests, recomputed from quest state),
+// posted, paid, refunded, and ok = held == active AND
+// held+paid+refunded == posted. The realm's coin balance must cover
+// held; pay() cross-checks the balance before every payout, and the
+// tests assert balance == held after each lifecycle step.
+func Solvency() (held int64, active int64, posted int64, paid int64, refunded int64, ok bool) {
+	for i := 1; i < nextQuest; i++ {
+		q := quests[i]
+		if q.Status == statusOpen || q.Status == statusClaimed || q.Status == statusSubmitted {
+			active += q.RewardUgnot
+		}
+	}
+	ok = heldTotal == active && heldTotal+paidTotal+refundTotal == totalPosted
+	return heldTotal, active, totalPosted, paidTotal, refundTotal, ok
+}
+
 // GetReputation returns (posted, completed, earned ugnot, failed
 // verdicts) for an address.
 func GetReputation(addr address) (posted int, completed int, earned int64, failed int) {
@@ -462,34 +629,54 @@ func GetReputation(addr address) (posted int, completed int, earned int64, faile
 	return r.Posted, r.Completed, r.Earned, r.Failed
 }
 
-// GetQuest returns a human-readable snapshot of one quest.
+// GetQuest returns a human-readable snapshot of one quest. User text
+// is returned RAW here (this is the machine read the Keeper judges);
+// Render() is the human page and markdown-escapes everything.
 func GetQuest(id int) string {
 	q := mustQuest(id)
-	return questString(q)
+	return questString(q, false)
 }
 
-// questString renders one quest as markdown-ish plain text.
-func questString(q *Quest) string {
-	s := "#" + strconv.Itoa(q.ID) + " " + q.Title + "\n"
+// questString renders one quest as markdown-ish plain text. With
+// safe=true every user-controlled field is markdown-escaped for
+// gnoweb; with safe=false the raw text is returned for machines.
+func questString(q *Quest, safe bool) string {
+	esc := func(s string) string {
+		if safe {
+			return sanitizeMD(s)
+		}
+		return s
+	}
+	escLine := func(s string) string {
+		if safe {
+			return sanitizeLine(s)
+		}
+		return s
+	}
+	s := "#" + strconv.Itoa(q.ID) + " " + escLine(q.Title) + "\n"
 	s += "- status: " + q.Status + "\n"
 	s += "- poster: " + q.Poster.String() + "\n"
-	s += "- category: " + q.Category + "\n"
+	s += "- category: " + escLine(q.Category) + "\n"
 	s += "- reward: " + strconv.FormatInt(q.RewardUgnot, 10) + " ugnot (" + formatGNOT(q.RewardUgnot) + " GNOT)\n"
 	s += "- auto-judge: " + strconv.FormatBool(q.AutoJudge) + "\n"
-	s += "- description: " + q.Description + "\n"
-	s += "- criteria: " + q.Criteria + "\n"
+	s += "- description: " + esc(q.Description) + "\n"
+	s += "- criteria: " + esc(q.Criteria) + "\n"
 	if q.Status != statusOpen {
 		s += "- claimer: " + q.Claimer.String() + "\n"
 		s += "- deadline: block " + strconv.FormatInt(q.DeadlineHeight, 10) + "\n"
 	}
 	if q.Proof != "" {
-		s += "- proof: " + q.Proof + "\n"
+		s += "- proof: " + esc(q.Proof) + "\n"
 	}
 	if q.ProofLink != "" {
-		s += "- proof link: " + q.ProofLink + "\n"
+		s += "- proof link: " + escLine(q.ProofLink) + "\n"
 	}
 	if q.Verdict != "" {
-		s += "- keeper verdict: " + q.Verdict + " — " + q.VerdictReason + "\n"
+		s += "- keeper verdict: " + q.Verdict + " — " + esc(q.VerdictReason) + "\n"
+	}
+	if q.Appealed {
+		s += "- appealed: true\n"
+		s += "- appeal reason: " + esc(q.AppealReason) + "\n"
 	}
 	if q.Attempts > 0 {
 		s += "- failed attempts: " + strconv.Itoa(q.Attempts) + "\n"
@@ -512,6 +699,89 @@ func formatGNOT(ugnot int64) string {
 	return strconv.FormatInt(whole, 10) + "." + fracStr
 }
 
+// --- Markdown sanitizing for Render ---
+//
+// Every user-controlled string (title, description, criteria, proof,
+// verdict/appeal reasons, event details, even the Render path) is
+// escaped before it reaches a gnoweb page, so quest text cannot
+// inject links, images, headings, code fences, or raw HTML into the
+// board. GetQuest stays raw for machines (the Keeper).
+
+// sanitizeMD escapes markdown/HTML control characters in multi-line
+// text. Line-leading list/heading markers are escaped per line.
+func sanitizeMD(s string) string {
+	out := ""
+	lineStart := true
+	lineDigits := true // line so far is only digits (ordered-list marker)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '\n':
+			out += "\n"
+			lineStart = true
+			lineDigits = true
+		case '\\', '`', '*', '_', '[', ']', '(', ')', '|', '~':
+			out += "\\" + string(c)
+			lineStart = false
+		case '<':
+			out += "&lt;"
+			lineStart = false
+		case '>':
+			if lineStart {
+				out += "\\>"
+			} else {
+				out += "&gt;"
+			}
+			lineStart = false
+		case '&':
+			out += "&amp;"
+			lineStart = false
+		case '#', '-', '+':
+			if lineStart {
+				out += "\\" + string(c)
+			} else {
+				out += string(c)
+			}
+			lineStart = false
+		case '.':
+			if lineDigits && !lineStart {
+				out += "\\."
+			} else {
+				out += "."
+			}
+			lineStart = false
+			lineDigits = false
+		case ' ', '\t':
+			out += " "
+			// Still effectively line start for marker purposes
+			// only before any non-space; keep flag as-is.
+		default:
+			out += string(c)
+			if c < '0' || c > '9' {
+				lineDigits = false
+			}
+			lineStart = false
+		}
+	}
+	return out
+}
+
+// sanitizeLine is sanitizeMD for single-line fields (title, category,
+// proof link, path): newlines and tabs collapse to spaces first, so
+// a title cannot break out of its list item or heading.
+func sanitizeLine(s string) string {
+	flat := ""
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\n' || c == '\r' || c == '\t' {
+			flat += " "
+		} else {
+			flat += string(c)
+		}
+	}
+	return sanitizeMD(flat)
+}
+
 // --- Render (gnoweb UI) ---
 
 // Render is the realm's UI on gnoweb.
@@ -519,6 +789,7 @@ func formatGNOT(ugnot int64) string {
 // "q/<id>"   -> one quest, with the gnokey commands to work it
 // "regulars" -> reputation leaderboard
 // "keeper"   -> how the Tavern Keeper works
+// "events"   -> audit log + solvency invariant
 func Render(path string) string {
 	if path == "" {
 		return renderIndex()
@@ -529,17 +800,20 @@ func Render(path string) string {
 	if path == "keeper" {
 		return renderKeeperPage()
 	}
+	if path == "events" {
+		return renderEvents()
+	}
 	if strings.HasPrefix(path, "q/") {
 		idStr := strings.TrimPrefix(path, "q/")
 		id, err := strconv.Atoi(idStr)
 		if err != nil {
-			return "unknown quest: " + idStr
+			return "unknown quest: " + sanitizeLine(idStr)
 		}
 		q, ok := quests[id]
 		if !ok {
-			return "quest #" + idStr + " does not exist yet."
+			return "quest #" + sanitizeLine(idStr) + " does not exist yet."
 		}
-		return "## Quest #" + strconv.Itoa(q.ID) + "\n\n" + questString(q) + "\n" +
+		return "## Quest #" + strconv.Itoa(q.ID) + "\n\n" + questString(q, true) + "\n" +
 			"### Work this quest (gnokey, Onyx testnet)\n\n" +
 			"```\n" +
 			"# claim it\n" +
@@ -555,7 +829,51 @@ func Render(path string) string {
 			"Agents: read `skills/agent-tavern/SKILL.md` in the repo — it teaches\n" +
 			"any gnomcp agent to find, claim and submit quests from its own key.\n"
 	}
-	return "Unknown page. Try the [board](.) or [regulars](regulars)."
+	return "Unknown page. Try the [board](.) or [regulars](regulars) or [events](events)."
+}
+
+// renderEvents is the audit page: solvency invariant first, then the
+// append-only event log (latest maxEventsShown, chronological).
+func renderEvents() string {
+	held, active, posted, paid, refunded, ok := Solvency()
+	s := "# 🧾 Audit log & solvency\n\n"
+	s += "Every state change on this board appends one event below —\n"
+	s += "QuestPosted, QuestClaimed, WorkSubmitted, VerdictPosted,\n"
+	s += "QuestPaid — so the full life of any escrow can be replayed\n"
+	s += "without trusting the board's summary numbers.\n\n"
+	s += "## Solvency invariant\n\n"
+	s += "- escrow held (ledger): " + strconv.FormatInt(held, 10) + " ugnot\n"
+	s += "- active escrow (sum of open/claimed/submitted rewards): " + strconv.FormatInt(active, 10) + " ugnot\n"
+	s += "- total posted: " + strconv.FormatInt(posted, 10) + " ugnot · paid: " + strconv.FormatInt(paid, 10) + " · refunded: " + strconv.FormatInt(refunded, 10) + "\n"
+	if ok {
+		s += "- invariant held == active escrow and held+paid+refunded == posted: **OK**\n"
+	} else {
+		s += "- invariant held == active escrow and held+paid+refunded == posted: **MISMATCH**\n"
+	}
+	s += "\n## Events (" + strconv.Itoa(len(events)) + " total"
+	start := 0
+	if len(events) > maxEventsShown {
+		start = len(events) - maxEventsShown
+		s += ", showing latest " + strconv.Itoa(maxEventsShown)
+	}
+	s += ")\n\n"
+	if len(events) == 0 {
+		s += "_No events yet._\n"
+	}
+	for i := start; i < len(events); i++ {
+		e := events[i]
+		s += "- block " + strconv.FormatInt(e.Height, 10) + " · **" + e.Kind + "**"
+		if e.QuestID > 0 {
+			s += " · [quest #" + strconv.Itoa(e.QuestID) + "](q/" + strconv.Itoa(e.QuestID) + ")"
+		}
+		s += " · " + e.Actor.String()
+		if e.Detail != "" {
+			s += " — " + sanitizeLine(e.Detail)
+		}
+		s += "\n"
+	}
+	s += "\n[Back to the board](.)\n"
+	return s
 }
 
 func renderIndex() string {
@@ -582,6 +900,12 @@ func renderIndex() string {
 	s += "- escrow held: " + strconv.FormatInt(heldTotal, 10) + " ugnot (" + formatGNOT(heldTotal) + " GNOT)\n"
 	s += "- paid to workers: " + strconv.FormatInt(paidTotal, 10) + " ugnot (" + formatGNOT(paidTotal) + " GNOT)\n"
 	s += "- refunded: " + strconv.FormatInt(refundTotal, 10) + " ugnot\n"
+	_, _, _, _, _, solvent := Solvency()
+	if solvent {
+		s += "- solvency invariant (held == active escrow): **OK** ([audit log](events))\n"
+	} else {
+		s += "- solvency invariant (held == active escrow): **MISMATCH** ([audit log](events))\n"
+	}
 	if keeper == address("") {
 		s += "- keeper: _not set yet_\n"
 	} else {
@@ -593,17 +917,17 @@ func renderIndex() string {
 	}
 	for i := nextQuest - 1; i >= 1; i-- {
 		q := quests[i]
-		s += "- [" + "#" + strconv.Itoa(q.ID) + " " + q.Title + "](q/" + strconv.Itoa(q.ID) + ") — "
+		s += "- [" + "#" + strconv.Itoa(q.ID) + " " + sanitizeLine(q.Title) + "](q/" + strconv.Itoa(q.ID) + ") — "
 		s += formatGNOT(q.RewardUgnot) + " GNOT · " + q.Status
 		if q.Category != "" {
-			s += " · " + q.Category
+			s += " · " + sanitizeLine(q.Category)
 		}
 		if q.AutoJudge {
 			s += " · auto-judge"
 		}
 		s += "\n"
 	}
-	s += "\n[Regulars leaderboard](regulars) · [How the Keeper works](keeper)\n"
+	s += "\n[Regulars leaderboard](regulars) · [How the Keeper works](keeper) · [Audit log & solvency](events)\n"
 	return s
 }
 
@@ -661,7 +985,12 @@ func renderKeeperPage() string {
 	s += "  `ApproveQuest` — the Keeper's verdict is advisory there.\n"
 	s += "- The Keeper cannot post, claim, approve, or cancel quests. Its\n"
 	s += "  only power is the verdict, and only the keeper address can\n"
-	s += "  call `KeeperVerdict`.\n\n"
+	s += "  call `KeeperVerdict`.\n"
+	s += "- A claimer who believes a fail verdict is wrong can appeal\n"
+	s += "  once per submission (`AppealVerdict`, within the appeal\n"
+	s += "  window): the Keeper re-judges the same proof, or the poster\n"
+	s += "  settles the appealed quest by hand. Every verdict and\n"
+	s += "  appeal is in the [audit log](events).\n\n"
 	if keeper == address("") {
 		s += "Keeper: _not set yet_ — the deployer appoints it with `SetKeeper`.\n"
 	} else {
